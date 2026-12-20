@@ -7,7 +7,7 @@
 
 #ifndef LAB_CPU
 #include <cuda_runtime.h>
-#include <thrust/device_ptr.h>
+#include <thrust/device_vector.h>
 #include <thrust/extrema.h>
 
 #ifndef LAB_BLOCKS
@@ -22,11 +22,11 @@ void check(cudaError_t status) {
         throw std::runtime_error(cudaGetErrorString(status));
 }
 
-struct AbsLess {
-    __host__ __device__ bool operator()(double a, double b) const {
-        return fabs(a) < fabs(b);
-    }
-};
+__global__ void absoluteValues(const double* column, double* values, int k, int n) {
+    int row = k + blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < n)
+        values[row] = fabs(column[row]);
+}
 
 __global__ void prepare_row(double* matrix, int stride, int n, int k,
                             int pivot_row, double pivot) {
@@ -52,7 +52,7 @@ __global__ void eliminate(double* matrix, int stride, int n, int k) {
         double factor = matrix[k * stride + row];
         for (int col = first_col; col < 2 * n; col += col_step) {
             double* column = matrix + col * stride;
-            column[row] = fma(-factor, column[k], column[row]);
+            column[row] -= factor * column[k];
         }
     }
 }
@@ -66,6 +66,7 @@ void invert(std::vector<double>& matrix, int n, int stride) {
     const dim3 blocks(grid_x, LAB_BLOCKS / grid_x);
     const dim3 threads(32, LAB_THREADS / 32);
 
+    thrust::device_vector<double> values(n);
     double* device = nullptr;
     size_t bytes = matrix.size() * sizeof(double);
     check(cudaMalloc(&device, bytes));
@@ -73,9 +74,11 @@ void invert(std::vector<double>& matrix, int n, int stride) {
         check(cudaMemcpy(device, matrix.data(), bytes, cudaMemcpyHostToDevice));
 
         for (int k = 0; k < n; ++k) {
-            auto column = thrust::device_pointer_cast(device + k * stride);
-            auto best = thrust::max_element(column + k, column + n, AbsLess{});
-            int pivot_row = static_cast<int>(best - column);
+            absoluteValues<<<(n - k + 255) / 256, 256>>>(
+                device + k * stride, values.data().get(), k, n);
+            check(cudaGetLastError());
+            auto best = thrust::max_element(values.begin() + k, values.end());
+            int pivot_row = static_cast<int>(best - values.begin());
 
             double pivot;
             check(cudaMemcpy(&pivot, device + k * stride + pivot_row,
@@ -120,9 +123,9 @@ void invert(std::vector<double>& matrix, int n, int stride) {
         for (int col = k + 1; col < 2 * n; ++col) {
             double* column = matrix.data() + col * stride;
             for (int row = 0; row < k; ++row)
-                column[row] = std::fma(-factors[row], column[k], column[row]);
+                column[row] -= factors[row] * column[k];
             for (int row = k + 1; row < n; ++row)
-                column[row] = std::fma(-factors[row], column[k], column[row]);
+                column[row] -= factors[row] * column[k];
         }
     }
 }
@@ -138,7 +141,7 @@ int main() {
         if (!(std::cin >> n) || n < 1 || n > 10000)
             throw std::runtime_error("invalid matrix size");
 
-        int stride = (n + 31) / 32 * 32;
+        int stride = n;
         std::vector<double> matrix(static_cast<size_t>(2 * n) * stride);
         for (int row = 0; row < n; ++row) {
             for (int col = 0; col < n; ++col) {

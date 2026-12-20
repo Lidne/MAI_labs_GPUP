@@ -11,8 +11,7 @@
 
 constexpr int K = 1 << 24;
 constexpr int MAX_N = 135000000;
-constexpr int TILE = 2 * THREADS;
-constexpr int CHUNK = 4096;
+constexpr int TILE = THREADS;
 
 static_assert(sizeof(int) == 4, "int must be 32-bit");
 static_assert(THREADS >= 32 && THREADS <= 1024 &&
@@ -38,21 +37,19 @@ __global__ void histogram(const int* data, int* hist, int n) {
 
 // Padding for 32 shared-memory banks.
 __device__ int padded(int i) {
-    return i + (i >> 5) + (i >> 10);
+    // One extra column after each row of 32 words (at most 32 rows).
+    return i + i / 32;
 }
 
 // Exclusive Blelloch scan within each tile.
 __global__ void scanBlocks(int* data, int* sums, int n, int tiles) {
-    __shared__ int s[TILE + (TILE >> 5) + (TILE >> 10)];
+    __shared__ int s[TILE + TILE / 32];
     int t = threadIdx.x;
 
     for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
         int base = tile * TILE;
-        int a = base + t;
-        int b = a + THREADS;
-
-        s[padded(t)] = a < n ? data[a] : 0;
-        s[padded(t + THREADS)] = b < n ? data[b] : 0;
+        int index = base + t;
+        s[padded(t)] = index < n ? data[index] : 0;
         __syncthreads();
 
         // Up-sweep: reduction.
@@ -80,8 +77,7 @@ __global__ void scanBlocks(int* data, int* sums, int n, int tiles) {
             __syncthreads();
         }
 
-        if (a < n) data[a] = s[padded(t)];
-        if (b < n) data[b] = s[padded(t + THREADS)];
+        if (index < n) data[index] = s[padded(t)];
         __syncthreads();
     }
 }
@@ -113,40 +109,15 @@ void scan(int* data, int n) {
     check(cudaFree(sums));
 }
 
-struct Task {
-    int key, begin, end;
-};
-
-// Write short runs directly. Split long runs into independent tasks.
-__global__ void restore(const int* prefix, int* data, int n,
-                        Task* tasks, int* taskCount) {
+// Each key occupies the interval between two consecutive prefixes.
+__global__ void restore(const int* prefix, int* data, int n) {
     int key = blockIdx.x * blockDim.x + threadIdx.x;
     int step = gridDim.x * blockDim.x;
-
     for (; key < K; key += step) {
         int begin = prefix[key];
         int end = key + 1 < K ? prefix[key + 1] : n;
-
-        if (end - begin <= 1024) {
-            for (int i = begin; i < end; ++i)
-                data[i] = key;
-        } else {
-            for (int i = begin; i < end; i += CHUNK) {
-                int j = atomicAdd(taskCount, 1);
-                int stop = i + CHUNK < end ? i + CHUNK : end;
-                tasks[j] = Task{key, i, stop};
-            }
-        }
-    }
-}
-
-__global__ void restoreLong(int* data, const Task* tasks,
-                            const int* taskCount) {
-    for (int j = blockIdx.x; j < *taskCount; j += gridDim.x) {
-        Task task = tasks[j];
-        for (int i = task.begin + threadIdx.x; i < task.end;
-             i += blockDim.x)
-            data[i] = task.key;
+        for (int i = begin; i < end; ++i)
+            data[i] = key;
     }
 }
 
@@ -166,33 +137,24 @@ int main() {
         if (h[i] < 0 || h[i] >= K)
             fail("number out of range");
 
-    int *data, *hist, *taskCount;
-    Task* tasks;
-    size_t capacity = size_t(n / 1025 + n / CHUNK + 1);
+    int *data, *hist;
 
     check(cudaMalloc(&data, bytes));
     check(cudaMalloc(&hist, size_t(K) * sizeof(int)));
-    check(cudaMalloc(&tasks, capacity * sizeof(Task)));
-    check(cudaMalloc(&taskCount, sizeof(int)));
     check(cudaMemcpy(data, h, bytes, cudaMemcpyHostToDevice));
     check(cudaMemset(hist, 0, size_t(K) * sizeof(int)));
-    check(cudaMemset(taskCount, 0, sizeof(int)));
 
     histogram<<<BLOCKS, THREADS>>>(data, hist, n);
     check(cudaGetLastError());
     scan(hist, K);
 
-    restore<<<BLOCKS, THREADS>>>(hist, data, n, tasks, taskCount);
-    check(cudaGetLastError());
-    restoreLong<<<BLOCKS, THREADS>>>(data, tasks, taskCount);
+    restore<<<BLOCKS, THREADS>>>(hist, data, n);
     check(cudaGetLastError());
 
     check(cudaMemcpy(h, data, bytes, cudaMemcpyDeviceToHost));
     if (std::fwrite(h, sizeof(int), n, stdout) != size_t(n))
         fail("output error");
 
-    check(cudaFree(taskCount));
-    check(cudaFree(tasks));
     check(cudaFree(hist));
     check(cudaFree(data));
     std::free(h);

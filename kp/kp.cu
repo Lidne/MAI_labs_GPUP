@@ -38,12 +38,13 @@ HD Vec cross(Vec a, Vec b) {
 HD Vec unit(Vec a) { return a * (1.0f / sqrtf(dot(a, a))); }
 HD Vec multiply(Vec a, Vec b) { return {a.x*b.x, a.y*b.y, a.z*b.z}; }
 
-struct Plane { Vec normal; float offset; };
+struct Triangle { int a, b, c; };
 struct Body {
     Vec center, color;
     float radius;
     int count;
-    Plane planes[20];
+    Vec vertices[20];
+    Triangle faces[36];
 };
 struct Scene {
     Body bodies[3];
@@ -55,40 +56,6 @@ struct Hit { float t; Vec normal, color; };
 struct RGBA { uint8_t r, g, b, a; };
 struct Pixel { RGBA rgba; uint32_t rays; };
 static_assert(sizeof(RGBA) == 4, "RGBA must contain four bytes");
-
-// Clip a ray against the planes of a convex solid in its local coordinates.
-HD bool intersectBody(const Body& body, const Ray& ray, Hit& hit) {
-    Vec p = ray.origin - body.center;
-    float b = dot(p, ray.direction);
-    float c = dot(p, p) - body.radius * body.radius;
-    float disc = b*b-c;
-    if ((c > 0 && b > 0) || disc < -eps) return false;
-
-    float enter = -1e30f, leave = hit.t;
-    int front = -1, back = -1;
-    for (int i = 0; i < body.count; ++i) {
-        const Plane& plane = body.planes[i];
-        float d = dot(plane.normal, ray.direction);
-        float h = plane.offset - dot(plane.normal, p);
-        if (fabsf(d) < 1e-7f) {
-            if (h < -eps) return false;
-            continue;
-        }
-        float t = h / d;
-        if (d < 0 && t > enter) { enter = t; front = i; }
-        if (d > 0 && t < leave) { leave = t; back = i; }
-        if (enter > leave) return false;
-    }
-    if (front >= 0 && enter > eps && enter < hit.t) {
-        hit = {enter, body.planes[front].normal, body.color};
-        return true;
-    }
-    if (back >= 0 && enter <= eps && leave > eps && leave < hit.t) {
-        hit = {leave, body.planes[back].normal, body.color};
-        return true;
-    }
-    return false;
-}
 
 HD bool intersectTriangle(Vec a, Vec b, Vec c, Vec color, const Ray& ray, Hit& hit) {
     Vec e1 = b-a, e2 = c-a;
@@ -107,6 +74,23 @@ HD bool intersectTriangle(Vec a, Vec b, Vec c, Vec color, const Ray& ray, Hit& h
     if (det < 0) normal = normal * -1.0f;
     hit = {t, normal, color};
     return true;
+}
+
+HD bool intersectBody(const Body& body, const Ray& ray, Hit& hit) {
+    // Skip triangles if the ray misses the bounding sphere.
+    Vec p = ray.origin - body.center;
+    float b = dot(p, ray.direction);
+    float c = dot(p, p) - body.radius * body.radius;
+    if ((c > 0 && b > 0) || b*b < c - eps) return false;
+
+    bool found = false;
+    for (int i = 0; i < body.count; ++i) {
+        Triangle f = body.faces[i];
+        if (intersectTriangle(body.vertices[f.a], body.vertices[f.b], body.vertices[f.c],
+                              body.color, ray, hit))
+            found = true;
+    }
+    return found;
 }
 
 HD bool intersectFloor(const Scene& s, const Ray& ray, Hit& hit) {
@@ -185,60 +169,86 @@ void cudaCheck(cudaError_t status) {
 }
 #endif
 
-std::vector<Vec> vertices(int body) {
-    if (body == 0) return {{1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}};
-
-    const float golden = (1 + sqrtf(5)) / 2;
-    std::vector<Vec> out;
-    if (body == 1) {
-        for (int x : {-1, 1}) for (int y : {-1, 1}) for (int z : {-1, 1})
-            out.push_back({float(x), float(y), float(z)});
-    }
-    for (int a : {-1, 1}) for (int b : {-1, 1}) {
-        float x = body == 1 ? a/golden : float(a), y = b*golden;
-        out.push_back({0,x,y});
-        out.push_back({y,0,x});
-        out.push_back({x,y,0});
-    }
-    for (Vec& p : out) p = unit(p);
-    return out;
+void setMesh(Body& body, const Vec* vertices, int vertexCount,
+             const Triangle* faces, int faceCount) {
+    for (int i = 0; i < vertexCount; ++i)
+        body.vertices[i] = body.center + vertices[i] * body.radius;
+    body.count = faceCount;
+    for (int i = 0; i < faceCount; ++i)
+        body.faces[i] = faces[i];
 }
 
-// Find support planes from vertex triples, merging coplanar triples.
-void buildBody(Body& body, int index) {
-    auto points = vertices(index);
-    int n = static_cast<int>(points.size());
-    for (int i = 0; i < n; ++i) for (int j = i+1; j < n; ++j) for (int k = j+1; k < n; ++k) {
-        Vec normal = cross(points[j]-points[i], points[k]-points[i]);
-        if (dot(normal, normal) < 1e-8f) continue;
-        normal = unit(normal);
-        float offset = dot(normal, points[i]);
-        if (fabsf(offset) < eps) continue;
-        if (offset < 0) { normal = normal * -1; offset = -offset; }
-        bool face = true;
-        for (Vec p : points)
-            if (dot(normal, p) > offset+eps) { face = false; break; }
-        if (!face) continue;
-        for (int f = 0; f < body.count; ++f)
-            if (dot(normal, body.planes[f].normal) > 1-eps) { face = false; break; }
-        if (!face) continue;
-        if (body.count == 20) throw std::runtime_error("too many faces");
-        body.planes[body.count++] = {normal, offset * body.radius};
-    }
-    const int expected[] = {8, 12, 20};
-    if (body.count != expected[index]) throw std::runtime_error("invalid solid geometry");
-
-    // Rotate the first face down so that a whole face can rest on the floor.
-    Vec z = body.planes[0].normal * -1;
-    Vec x = unit(cross(Vec{0,0,1}, z));
-    Vec y = cross(z, x);
-    float angle = 0.21f + 0.49f*index;
-    float c = cosf(angle), s = sinf(angle);
-    for (int i = 0; i < body.count; ++i) {
-        Vec p = body.planes[i].normal;
-        float u = dot(p, x), v = dot(p, y);
-        body.planes[i].normal = {c*u-s*v, s*u+c*v, dot(p,z)};
-    }
+void buildBodies(Scene& scene) {
+    // Unit-radius models with one face down. Each pentagon uses three triangles.
+    const Vec octaVertices[] = {
+        {0.77667569f, -0.25187604f, -0.57735027f},
+        {-0.77667569f, 0.25187604f, 0.57735027f},
+        {-0.60646889f, -0.54668286f, -0.57735027f},
+        {0.60646889f, 0.54668286f, 0.57735027f},
+        {-0.17020680f, 0.79855890f, -0.57735027f},
+        {0.17020680f, -0.79855890f, 0.57735027f},
+    };
+    const Triangle octaFaces[] = {
+        {0, 2, 4}, {0, 2, 5}, {0, 3, 4}, {0, 3, 5},
+        {1, 2, 4}, {1, 2, 5}, {1, 3, 4}, {1, 3, 5},
+    };
+    const Vec dodecaVertices[] = {
+        {0.22846062f, -0.56243223f, -0.79465447f},
+        {-0.51541789f, 0.32073145f, -0.79465447f},
+        {0.97972452f, 0.07034862f, -0.18759247f},
+        {0.23584601f, 0.95351231f, -0.18759247f},
+        {-0.23584601f, -0.95351231f, 0.18759247f},
+        {-0.97972452f, -0.07034862f, 0.18759247f},
+        {0.51541789f, -0.32073145f, 0.79465447f},
+        {-0.22846062f, 0.56243223f, 0.79465447f},
+        {0.36965704f, -0.91003447f, -0.18759247f},
+        {0.60550305f, 0.04347784f, -0.79465447f},
+        {-0.46430663f, -0.39108008f, -0.79465447f},
+        {-0.83396367f, 0.51895439f, -0.18759247f},
+        {-0.14576085f, -0.58930302f, 0.79465447f},
+        {0.75126390f, 0.63278086f, 0.18759247f},
+        {0.83396367f, -0.51895439f, 0.18759247f},
+        {0.14576085f, 0.58930302f, -0.79465447f},
+        {-0.75126390f, -0.63278086f, -0.18759247f},
+        {-0.36965704f, 0.91003447f, 0.18759247f},
+        {-0.60550305f, -0.04347784f, 0.79465447f},
+        {0.46430663f, 0.39108008f, 0.79465447f},
+    };
+    const Triangle dodecaFaces[] = {
+        {0, 10, 1}, {0, 1, 15}, {0, 15, 9}, {0, 8, 14},
+        {0, 14, 2}, {0, 2, 9}, {0, 8, 4}, {0, 4, 16},
+        {0, 16, 10}, {1, 11, 17}, {1, 17, 3}, {1, 3, 15},
+        {1, 10, 16}, {1, 16, 5}, {1, 5, 11}, {2, 9, 15},
+        {2, 15, 3}, {2, 3, 13}, {2, 13, 19}, {2, 19, 6},
+        {2, 6, 14}, {3, 17, 7}, {3, 7, 19}, {3, 19, 13},
+        {4, 16, 5}, {4, 5, 18}, {4, 18, 12}, {4, 8, 14},
+        {4, 14, 6}, {4, 6, 12}, {5, 18, 7}, {5, 7, 17},
+        {5, 17, 11}, {6, 19, 7}, {6, 7, 18}, {6, 18, 12},
+    };
+    const Vec icosaVertices[] = {
+        {0.30738332f, -0.52348807f, -0.79465447f},
+        {0.29966231f, 0.52794580f, -0.79465447f},
+        {-0.60704563f, -0.00445773f, -0.79465447f},
+        {-0.98222046f, -0.00721276f, 0.18759247f},
+        {0.49735667f, -0.84702149f, 0.18759247f},
+        {0.48486380f, 0.85423425f, 0.18759247f},
+        {0.98222046f, 0.00721276f, -0.18759247f},
+        {-0.49735667f, 0.84702149f, -0.18759247f},
+        {-0.48486380f, -0.85423425f, -0.18759247f},
+        {-0.30738332f, 0.52348807f, 0.79465447f},
+        {-0.29966231f, -0.52794580f, 0.79465447f},
+        {0.60704563f, 0.00445773f, 0.79465447f},
+    };
+    const Triangle icosaFaces[] = {
+        {0, 1, 2}, {0, 1, 6}, {0, 8, 2}, {0, 4, 6},
+        {0, 8, 4}, {1, 2, 7}, {1, 5, 6}, {1, 5, 7},
+        {2, 3, 7}, {2, 8, 3}, {3, 9, 7}, {3, 8, 10},
+        {3, 9, 10}, {4, 11, 6}, {4, 8, 10}, {4, 10, 11},
+        {5, 11, 6}, {5, 9, 7}, {5, 9, 11}, {9, 10, 11},
+    };
+    setMesh(scene.bodies[0], octaVertices, 6, octaFaces, 8);
+    setMesh(scene.bodies[1], dodecaVertices, 20, dodecaFaces, 36);
+    setMesh(scene.bodies[2], icosaVertices, 12, icosaFaces, 20);
 }
 
 struct Motion {
@@ -319,8 +329,8 @@ void run(bool gpu) {
         int edgeLights;
         if (!(std::cin >> body.radius >> reflection >> transparency >> edgeLights) || body.radius <= 0)
             throw std::runtime_error("invalid solid parameters");
-        buildBody(body, i);
     }
+    buildBodies(scene);
     for (Vec& p : scene.floor) p = readVec();
     std::string texture;
     float reflection;

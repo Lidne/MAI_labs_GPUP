@@ -8,7 +8,8 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
-#include <limits>
+#include <cmath>
+#include <utility>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -17,7 +18,7 @@ constexpr int maxClasses = 32;
 constexpr int maxSamples = 1 << 19;
 constexpr std::int64_t maxPixels = 400000000;
 
-struct alignas(4) Pixel {
+struct Pixel {
     unsigned char r, g, b, a;
 };
 static_assert(sizeof(Pixel) == 4, "RGBA must occupy four bytes");
@@ -32,46 +33,53 @@ ClassModel trainClass(const std::vector<Pixel>& image, int width, int height) {
     if (!(std::cin >> sampleCount) || sampleCount < 2 || sampleCount > maxSamples)
         throw std::runtime_error("invalid sample size");
 
-    std::int64_t sum[3] = {};
-    std::int64_t products[3][3] = {};
-    for (int i = 0; i < sampleCount; ++i) {
+    ClassModel model{};
+    // Exact moments keep the model independent of sample order.
+    std::int64_t sum[3] = {}, products[3][3] = {};
+    for (int k = 0; k < sampleCount; ++k) {
         int x, y;
         if (!(std::cin >> x >> y) || x < 0 || x >= width || y < 0 || y >= height)
             throw std::runtime_error("invalid sample coordinates");
-        const Pixel p = image[y * width + x];
-        const int rgb[3] = {p.r, p.g, p.b};
-        for (int row = 0; row < 3; ++row) {
-            sum[row] += rgb[row];
-            for (int col = row; col < 3; ++col)
-                products[row][col] += rgb[row] * rgb[col];
+        Pixel p = image[y * width + x];
+        int rgb[] = {p.r, p.g, p.b};
+        for (int i = 0; i < 3; ++i) {
+            sum[i] += rgb[i];
+            for (int j = 0; j < 3; ++j)
+                products[i][j] += rgb[i] * rgb[j];
         }
     }
-
-    const long double denominator = static_cast<long double>(sampleCount) * (sampleCount - 1);
-    long double cov[3][3] = {};
-    for (int row = 0; row < 3; ++row)
-        for (int col = row; col < 3; ++col)
-            cov[row][col] = (sampleCount * products[row][col] - sum[row] * sum[col])
-                          / denominator;
-
-    const long double a = cov[0][0], b = cov[0][1], c = cov[0][2];
-    const long double d = cov[1][1], e = cov[1][2], f = cov[2][2];
-    const long double adj[3][3] = {
-        {d * f - e * e, c * e - b * f, b * e - c * d},
-        {c * e - b * f, a * f - c * c, b * c - a * e},
-        {b * e - c * d, b * c - a * e, a * d - b * b}
-    };
-    const long double det = a * adj[0][0] + b * adj[0][1] + c * adj[0][2];
-    const long double tolerance = 64 * std::numeric_limits<long double>::epsilon();
-    if (det <= tolerance * a * d * f)
-        throw std::runtime_error("singular covariance matrix");
-
-    ClassModel model{};
-    for (int row = 0; row < 3; ++row) {
-        model.mean[row] = static_cast<double>(sum[row]) / sampleCount;
-        for (int col = 0; col < 3; ++col)
-            model.inverse[row][col] = static_cast<double>(adj[row][col] / det);
+    // Sample covariance and identity matrix.
+    double a[3][6] = {};
+    const double n = sampleCount;
+    for (int i = 0; i < 3; ++i) {
+        model.mean[i] = sum[i] / n;
+        for (int j = 0; j < 3; ++j)
+            a[i][j] = (products[i][j] * sampleCount - sum[i] * sum[j]) / (n * (n - 1));
+        a[i][i + 3] = 1;
     }
+
+    // Invert the covariance matrix by elimination as in lab 4.
+    for (int k = 0; k < 3; ++k) {
+        int best = k;
+        for (int i = k + 1; i < 3; ++i)
+            if (std::abs(a[i][k]) > std::abs(a[best][k])) best = i;
+        if (std::abs(a[best][k]) < 1e-12)
+            throw std::runtime_error("singular covariance matrix");
+        for (int j = 0; j < 6; ++j)
+            std::swap(a[k][j], a[best][j]);
+        double pivot = a[k][k];
+        for (int j = 0; j < 6; ++j)
+            a[k][j] /= pivot;
+        for (int i = 0; i < 3; ++i) {
+            if (i == k) continue;
+            double factor = a[i][k];
+            for (int j = 0; j < 6; ++j)
+                a[i][j] -= factor * a[k][j];
+        }
+    }
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            model.inverse[i][j] = a[i][j + 3];
     return model;
 }
 

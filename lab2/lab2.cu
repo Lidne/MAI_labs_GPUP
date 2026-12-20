@@ -24,7 +24,7 @@ __device__ float brightness(cudaTextureObject_t image, int x, int y) {
     return 0.299f * p.x + 0.587f * p.y + 0.114f * p.z;
 }
 
-__global__ __launch_bounds__(BLOCK_X * BLOCK_Y)
+__global__
 void prewitt(cudaTextureObject_t image, uchar4* out, int w, int h) {
     int x0 = blockIdx.x * blockDim.x + threadIdx.x;
     int y0 = blockIdx.y * blockDim.y + threadIdx.y;
@@ -53,8 +53,12 @@ void prewitt(cudaTextureObject_t image, uchar4* out, int w, int h) {
 
 int main() try {
     std::string input, output;
-    if (!(std::cin >> input >> output))
+    if (!std::getline(std::cin, input) || !std::getline(std::cin, output))
         throw std::runtime_error("expected input and output paths");
+    for (auto* path : {&input, &output}) {
+        if (!path->empty() && path->back() == '\r') path->pop_back();
+        if (path->empty()) throw std::runtime_error("empty image path");
+    }
 
     std::ifstream in(input, std::ios::binary);
     int32_t w, h;

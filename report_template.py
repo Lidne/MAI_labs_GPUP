@@ -1,4 +1,7 @@
 import argparse
+import csv
+import json
+from statistics import median
 import os
 from pathlib import Path
 
@@ -22,6 +25,7 @@ from xml.sax.saxutils import escape
 BASE = Path(__file__).resolve().parent
 FONT_DIRS = [
     Path(os.environ.get("REPORT_FONT_DIR", str(BASE / "fonts"))),
+    BASE / "GPU-reports" / "fonts",
     Path("/usr/share/fonts/truetype/liberation2"),
     Path("/usr/share/fonts/truetype/liberation"),
     Path("/usr/share/fonts/TTF"),
@@ -187,3 +191,63 @@ class Report:
 class LabReport(Report):
     def __init__(self, source, number, topics):
         super().__init__(source, f'Лабораторная работа №{number}', topics, f'lab{number}_report.pdf')
+
+
+def hardware(report):
+    report.head('Программное и аппаратное обеспечение')
+    report.table([
+        ['Компонент', 'Характеристики стенда'],
+        ['Процессор', 'Intel Core i5-11400F, 6 ядер, 12 логических процессоров'],
+        ['Видеокарта', 'NVIDIA GeForce RTX 3060, 12 ГиБ, Compute Capability 8.6'],
+        ['Параметры CUDA', '28 мультипроцессоров, 32 потока в warp, до 1024 потоков в блоке'],
+        ['Среда', 'Arch Linux в WSL 2, ядро 6.6.87.2, 15,6 ГиБ ОЗУ в WSL'],
+        ['Сборка', 'CUDA Toolkit 13.5.79, g++ 16.2.1, оптимизация -O3, sm_86'],
+    ], [1, 2.4])
+
+
+def number(value):
+    return f'{value:.5f}'.rstrip('0').rstrip('.').replace('.', ',')
+
+
+def results(report, labels, names):
+    data = json.loads((report.base / 'measurements.json').read_text())
+    rows = [['Конфигурация', *labels]]
+    for key, name in names.items():
+        rows.append([name, *(number(median(row[key])) for row in data.values())])
+    report.table(rows, [1.6] + [1]*len(labels))
+    return data
+
+
+def profiling(report, workload, observation):
+    profile = json.loads((report.base / 'profile.json').read_text())
+    with (report.base / 'nsys_api.csv').open(newline='') as f:
+        api = list(csv.DictReader(f))
+    report.page()
+    report.head('Профилирование CUDA')
+    report.p(f'В установленном CUDA Toolkit 13.5 утилита nvprof отсутствует. Для анализа '
+             f'вызовов CUDA API использован NVIDIA Nsight Systems {profile["version"].split("-")[0]}. '
+             f'{workload} Запуск выполнен со штатными параметрами сетки и блока.')
+    report.code('nsys profile --trace=cuda-sw --sample=none --cpuctxsw=none \\\n' +
+                f'-o run ./bin/{report.base.name} < input > output\n' +
+                'nsys stats -r cuda_api_sum run.nsys-rep')
+    report.sub('Время вызовов на CPU')
+    report.p('В таблице приведены пять функций с наибольшим суммарным временем за один запуск. '
+             'Доля рассчитана относительно времени всех вызовов CUDA API. Интервал cudaLaunchKernel '
+             'характеризует отправку работы на GPU. Ожидание результата может попасть в другие вызовы.')
+    report.table([['Функция', 'Вызовы', 'Сумма, мс', 'Макс., мс', 'Доля, %']] + [
+        [row['Name'], row['Num Calls'],
+         number(round(int(row['Total Time (ns)']) / 1e6, 3)),
+         number(round(int(row['Max (ns)']) / 1e6, 3)), row['Time (%)'].replace('.', ',')]
+        for row in api[:5]], [2.1, 1, 1, 1, 1])
+    report.p(observation)
+    report.sub('Интервалы запусков ядер')
+    report.p('Трасса WSL не содержит длительностей ядер. В отдельной сборке до и после каждого '
+             'запуска в поток помещены события CUDA. Для каждого ядра приведена медиана суммарного '
+             'времени за три прогона. Синхронизация после каждого запуска меняет режим исполнения, '
+             'поэтому эти интервалы нельзя напрямую суммировать с результатами основного теста.')
+    report.table([['Ядро', 'Запусков за прогон', 'Сумма, мс']] + [
+        [k, str(profile['calls'][k]), number(round(median(times), 4))]
+        for k, times in profile['ms'].items()], [1.5, 1.3, 1])
+    slowest = max(profile['ms'], key=lambda k: median(profile['ms'][k]))
+    report.p(f'Среди измеренных ядер наибольшее суммарное время заняло {slowest}. '
+             'В таблицу включены только собственные ядра программы.')
