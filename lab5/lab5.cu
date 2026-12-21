@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+
 #include <cstdio>
 #include <cstdlib>
 
@@ -15,7 +16,8 @@ constexpr int TILE = THREADS;
 
 static_assert(sizeof(int) == 4, "int must be 32-bit");
 static_assert(THREADS >= 32 && THREADS <= 1024 &&
-              (THREADS & (THREADS - 1)) == 0, "invalid THREADS");
+                  (THREADS & (THREADS - 1)) == 0,
+              "invalid THREADS");
 static_assert(BLOCKS > 0, "invalid BLOCKS");
 
 void fail(const char* message) {
@@ -35,13 +37,10 @@ __global__ void histogram(const int* data, int* hist, int n) {
         atomicAdd(&hist[data[i]], 1);
 }
 
-// Padding for 32 shared-memory banks.
 __device__ int padded(int i) {
-    // One extra column after each row of 32 words (at most 32 rows).
     return i + i / 32;
 }
 
-// Exclusive Blelloch scan within each tile.
 __global__ void scanBlocks(int* data, int* sums, int n, int tiles) {
     __shared__ int s[TILE + TILE / 32];
     int t = threadIdx.x;
@@ -52,7 +51,6 @@ __global__ void scanBlocks(int* data, int* sums, int n, int tiles) {
         s[padded(t)] = index < n ? data[index] : 0;
         __syncthreads();
 
-        // Up-sweep: reduction.
         for (int d = 1; d < TILE; d *= 2) {
             int i = (t + 1) * 2 * d - 1;
             if (i < TILE)
@@ -66,7 +64,6 @@ __global__ void scanBlocks(int* data, int* sums, int n, int tiles) {
         }
         __syncthreads();
 
-        // Down-sweep: propagate exclusive prefix sums.
         for (int d = TILE / 2; d >= 1; d /= 2) {
             int i = (t + 1) * 2 * d - 1;
             if (i < TILE) {
@@ -89,7 +86,6 @@ __global__ void addOffsets(int* data, const int* sums, int n) {
         data[i] += sums[i / TILE];
 }
 
-// Host-side recursion; no dynamic parallelism required.
 void scan(int* data, int n) {
     if (n <= 0) return;
 
@@ -109,7 +105,6 @@ void scan(int* data, int n) {
     check(cudaFree(sums));
 }
 
-// Each key occupies the interval between two consecutive prefixes.
 __global__ void restore(const int* prefix, int* data, int n) {
     int key = blockIdx.x * blockDim.x + threadIdx.x;
     int step = gridDim.x * blockDim.x;

@@ -5,13 +5,13 @@
 #define BOTH
 #endif
 
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
-#include <cmath>
-#include <utility>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 constexpr int maxClasses = 32;
@@ -34,7 +34,6 @@ ClassModel trainClass(const std::vector<Pixel>& image, int width, int height) {
         throw std::runtime_error("invalid sample size");
 
     ClassModel model{};
-    // Exact moments keep the model independent of sample order.
     std::int64_t sum[3] = {}, products[3][3] = {};
     for (int k = 0; k < sampleCount; ++k) {
         int x, y;
@@ -48,7 +47,6 @@ ClassModel trainClass(const std::vector<Pixel>& image, int width, int height) {
                 products[i][j] += rgb[i] * rgb[j];
         }
     }
-    // Sample covariance and identity matrix.
     double a[3][6] = {};
     const double n = sampleCount;
     for (int i = 0; i < 3; ++i) {
@@ -58,7 +56,6 @@ ClassModel trainClass(const std::vector<Pixel>& image, int width, int height) {
         a[i][i + 3] = 1;
     }
 
-    // Invert the covariance matrix by elimination as in lab 4.
     for (int k = 0; k < 3; ++k) {
         int best = k;
         for (int i = k + 1; i < 3; ++i)
@@ -88,9 +85,7 @@ BOTH double distanceSquared(Pixel p, const ClassModel& model) {
     const double y = p.g - model.mean[1];
     const double z = p.b - model.mean[2];
     const auto& m = model.inverse;
-    return x * (m[0][0] * x + m[0][1] * y + m[0][2] * z)
-         + y * (m[1][0] * x + m[1][1] * y + m[1][2] * z)
-         + z * (m[2][0] * x + m[2][1] * y + m[2][2] * z);
+    return x * (m[0][0] * x + m[0][1] * y + m[0][2] * z) + y * (m[1][0] * x + m[1][1] * y + m[1][2] * z) + z * (m[2][0] * x + m[2][1] * y + m[2][2] * z);
 }
 
 BOTH unsigned char classifyPixel(Pixel p, const ClassModel* models, int classCount) {
@@ -106,12 +101,6 @@ BOTH unsigned char classifyPixel(Pixel p, const ClassModel* models, int classCou
     return bestClass;
 }
 
-#ifdef CPU_ONLY
-void classifyImage(std::vector<Pixel>& image, const ClassModel* models, int classCount) {
-    for (Pixel& p : image)
-        p.a = classifyPixel(p, models, classCount);
-}
-#else
 __constant__ ClassModel deviceModels[maxClasses];
 
 __global__ void classifyKernel(Pixel* image, int count, int classCount) {
@@ -145,7 +134,6 @@ void classifyImage(std::vector<Pixel>& image, const ClassModel* models, int clas
     }
     checkCuda(cudaFree(deviceImage));
 }
-#endif
 
 int main() {
     try {
@@ -154,8 +142,7 @@ int main() {
 
         std::string inputPath, outputPath;
         int classCount;
-        if (!std::getline(std::cin, inputPath) || !std::getline(std::cin, outputPath)
-            || !(std::cin >> classCount) || classCount < 1 || classCount > maxClasses)
+        if (!std::getline(std::cin, inputPath) || !std::getline(std::cin, outputPath) || !(std::cin >> classCount) || classCount < 1 || classCount > maxClasses)
             throw std::runtime_error("invalid input");
         for (std::string* path : {&inputPath, &outputPath}) {
             if (!path->empty() && path->back() == '\r')
@@ -166,9 +153,7 @@ int main() {
 
         std::ifstream input(inputPath, std::ios::binary);
         std::int32_t width, height;
-        if (!input.read(reinterpret_cast<char*>(&width), sizeof(width))
-            || !input.read(reinterpret_cast<char*>(&height), sizeof(height))
-            || width <= 0 || height <= 0 || std::int64_t{width} * height > maxPixels)
+        if (!input.read(reinterpret_cast<char*>(&width), sizeof(width)) || !input.read(reinterpret_cast<char*>(&height), sizeof(height)) || width <= 0 || height <= 0 || std::int64_t{width} * height > maxPixels)
             throw std::runtime_error("invalid image header");
 
         std::vector<Pixel> image(std::int64_t{width} * height);
